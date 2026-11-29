@@ -104,6 +104,7 @@ type ClientConfigurationLocation = Pick<
   | "configPathError"
   | "readOnlyLowerLayers"
   | "inlineConfiguration"
+  | "readUpperLayers"
 > & { readonly format?: ClientConfigurationFormat };
 
 interface ClientConfigurationReadOptions {
@@ -249,6 +250,71 @@ export const readClientConfigurationFiles = async (
   return failure === undefined ? documents : err(failure);
 };
 
+/** The read-only layers above a client's files, as merge sources. */
+export const inlineSources = ({
+  inlineConfiguration,
+}: Pick<SetupClient, "inlineConfiguration">): readonly Extract<
+  ClientConfigurationSource,
+  { readonly inlineOrigin: string }
+>[] =>
+  inlineConfiguration?.documents.map((document) => ({
+    ...document,
+    inlineOrigin: inlineConfiguration.origin,
+  })) ?? [];
+
+/** The first path that is, or links to, a file REA may only read. */
+export const reachedReadOnlyFile = async (
+  paths: readonly string[],
+  readOnlyFiles: readonly string[],
+): Promise<
+  { readonly path: string; readonly readOnlyFile: string } | undefined
+> => {
+  // An unresolvable path keeps its spelling; reading it reports the cause.
+  const destination = (path: string) =>
+    canonicalCallerPath(path).catch(() => path);
+  const protectedFiles = await Promise.all(readOnlyFiles.map(destination));
+  for (const path of paths) {
+    const index = protectedFiles.indexOf(await destination(path));
+    const readOnlyFile = readOnlyFiles[index];
+    if (readOnlyFile !== undefined) return { path, readOnlyFile };
+  }
+  return undefined;
+};
+
+export const reachedReadOnlyFileDetail = ({
+  path,
+  readOnlyFile,
+}: {
+  readonly path: string;
+  readonly readOnlyFile: string;
+}): string =>
+  `${path} reaches the system configuration file ${readOnlyFile}, which REA does not edit. Select a file that does not reach it.`;
+
+/** The client with its file-backed upper layers as they are now. */
+export const currentUpperLayers = async <
+  Client extends Pick<
+    SetupClient,
+    "configPath" | "inlineConfiguration" | "readUpperLayers"
+  >,
+>(
+  client: Client,
+  resources?: ArtifactResourceScope,
+): Promise<Result<Client, ClientConfigurationFileError>> => {
+  if (client.readUpperLayers === undefined) return ok(client);
+  const read = await client.readUpperLayers(resources);
+  if (!read.ok)
+    return err({
+      kind: "unreadable",
+      path: read.error.path,
+      detail: read.error.message,
+    });
+  const { inlineConfiguration: _selected, ...rest } = client;
+  return ok({
+    ...(rest as Client),
+    ...(read.value === undefined ? {} : { inlineConfiguration: read.value }),
+  });
+};
+
 const readUserConfigurationSources = async (
   client: ClientConfigurationLocation,
   resources: ArtifactResourceScope | undefined,
@@ -287,11 +353,9 @@ const readUserConfigurationSources = async (
     documents.push({ ...document.value, sourcePath: path });
   }
   // The inline layer is read-only and can replace lower file values.
-  if (client.inlineConfiguration !== undefined)
-    documents.push({
-      ...client.inlineConfiguration.parsed,
-      inlineOrigin: client.inlineConfiguration.origin,
-    });
+  const upper = await currentUpperLayers(client, resources);
+  if (!upper.ok) return upper;
+  documents.push(...inlineSources(upper.value));
   return ok(documents);
 };
 
@@ -410,10 +474,36 @@ export const inlineRegistrationOrigins = (
   const inline = client.inlineConfiguration;
   const name = PRODUCT_IDENTITY.mcpServerKey;
   return inline !== undefined &&
-    (Object.hasOwn(inline.parsed.servers, name) ||
-      Object.hasOwn(inline.parsed.legacyServers, name))
+    inline.documents.some(
+      ({ servers, legacyServers }) =>
+        Object.hasOwn(servers, name) || Object.hasOwn(legacyServers, name),
+    )
     ? [inline.origin]
     : [];
+};
+
+const overridingFileFact = (
+  sources: readonly ClientConfigurationSource[],
+): Pick<
+  EffectiveClientRegistrationConfiguration,
+  "overridingConfigPath" | "overridingSuppliesLauncher"
+> => {
+  const upper = sources.filter(
+    ({ inlineOrigin }) => inlineOrigin !== undefined,
+  );
+  const declarations = serverDeclarations(upper);
+  const declaring = declarations.at(-1)?.source;
+  const path =
+    declaring !== undefined && "readOnlyPath" in declaring
+      ? declaring.readOnlyPath
+      : undefined;
+  if (typeof path !== "string") return {};
+  return {
+    overridingConfigPath: path,
+    ...(declarations.some(declaresLauncher)
+      ? { overridingSuppliesLauncher: true as const }
+      : {}),
+  };
 };
 
 /**
@@ -430,7 +520,7 @@ export const inlineRegistrationOverride = (
   const inline = sources.filter(
     ({ inlineOrigin }) => inlineOrigin !== undefined,
   );
-  const declaring = inline.find(
+  const declaring = inline.findLast(
     (layer) =>
       Object.hasOwn(layer.servers, name) ||
       Object.hasOwn(layer.legacyServers, name),
@@ -471,7 +561,7 @@ export const inlineRegistrationEnvironment = (
   sources: readonly ClientConfigurationSource[],
 ): Readonly<Record<string, string>> => {
   const name = PRODUCT_IDENTITY.mcpServerKey;
-  const declaring = sources.find(
+  const declaring = sources.findLast(
     (layer) =>
       layer.inlineOrigin !== undefined &&
       (Object.hasOwn(layer.servers, name) ||
@@ -579,6 +669,13 @@ export interface EffectiveClientRegistrationConfiguration {
   readonly activationConfigPath?: string;
   readonly declarations: readonly ServerDeclaration[];
   readonly projectInspection?: "evaluated" | "untrusted";
+  /**
+   * The read-only file above the writable layers that sets REA's entry, so the
+   * client runs that definition rather than the one in `configPath`.
+   */
+  readonly overridingConfigPath?: string;
+  /** That file also supplies the launcher, not only other members. */
+  readonly overridingSuppliesLauncher?: true;
   /** One source per admitted project pathname, ordered by its final native occurrence. */
   readonly projectSources?: readonly ProjectConfigurationSource[];
   /** Readiness can fail while parsed launcher identity remains available. */
@@ -648,6 +745,25 @@ export const readEffectiveClientRegistrationConfiguration = async (
   );
   if (!paths.ok) return paths;
   const target = project.writeTarget;
+  // A project link into a system folder must not become writable.
+  if (target !== undefined || project.mode === "ownership") {
+    const reached = await reachedReadOnlyFile(
+      [
+        ...(target === undefined ? [] : [target.path, target.transactionPath]),
+        ...paths.value.flatMap(({ path, userPath }) =>
+          userPath === undefined ? [path] : [],
+        ),
+      ],
+      client.readOnlyFiles ?? [],
+    );
+    if (reached !== undefined)
+      return err({
+        kind: "unreadable",
+        path: reached.path,
+        scope: "project",
+        detail: reachedReadOnlyFileDetail(reached),
+      });
+  }
   if (target !== undefined) {
     const selected = paths.value.find(({ path }) => path === target.path);
     if (selected?.userPath !== undefined)
@@ -754,7 +870,12 @@ export const readEffectiveClientRegistrationConfiguration = async (
     const source = userByPath.get(userPath);
     return source === undefined ? [] : [{ path, source }];
   });
-  const sources = [...user.value];
+  const sources = user.value.filter(
+    ({ inlineOrigin }) => inlineOrigin === undefined,
+  );
+  const upper = user.value.filter(
+    ({ inlineOrigin }) => inlineOrigin !== undefined,
+  );
   const projectSources = new Map<
     string,
     ProjectConfigurationSource | undefined
@@ -790,6 +911,7 @@ export const readEffectiveClientRegistrationConfiguration = async (
     if (source === undefined) continue;
     sources.push(source);
   }
+  sources.push(...upper);
 
   const original = projectRegistration(sources, client.format, platform);
   if (!original.ok) return original;
@@ -843,6 +965,7 @@ export const readEffectiveClientRegistrationConfiguration = async (
   }
 
   const projectFacts = {
+    ...overridingFileFact(sources),
     declarations: active,
     projectInspection: "evaluated" as const,
     ...(project.mode === "ownership"
@@ -966,6 +1089,7 @@ const readEffectiveUserConfiguration = async (
     platform,
   );
   const native = {
+    ...overridingFileFact(nativeSources.value),
     document: nativeDocument,
     configPath: client.configPath,
     declarations: activeDeclarations(

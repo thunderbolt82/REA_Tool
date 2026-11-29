@@ -163,6 +163,24 @@ export const readClientRegistrationStatuses = async (
     await readClientRegistrationInspections(home, currentCommandPath, options)
   ).map(({ status }) => status);
 
+/** Report the read-only file the client runs instead of a writable layer. */
+const runningRegistrationView = (
+  configuration: EffectiveClientRegistrationConfiguration,
+): EffectiveClientRegistrationConfiguration => {
+  const path = configuration.overridingConfigPath;
+  if (path === undefined) return configuration;
+  const {
+    scope: _scope,
+    activationScope: _activationScope,
+    ...facts
+  } = configuration;
+  const view = { ...facts, configPath: path, activationConfigPath: path };
+  // A lower file keeps owning the launcher this layer does not declare.
+  if (configuration.overridingSuppliesLauncher !== true) return view;
+  const { launcherScope: _launcherScope, ...owned } = view;
+  return { ...owned, launcherConfigPath: path };
+};
+
 /** Parse effective registrations and their client-specific activation once.
  * A supplied scope retains failed cleanup; otherwise transfer its exact failure.
  */
@@ -184,6 +202,7 @@ export const readClientRegistrationInspections = async (
     options.platform,
     options.environment,
     options.systemPaths,
+    options.resources,
   )) {
     const record = (
       status: ClientRegistrationStatus,
@@ -267,13 +286,14 @@ export const readClientRegistrationInspections = async (
         });
         continue;
       }
+      const effective = runningRegistrationView(configuration.value);
       const {
         document: parsed,
         configPath,
         scope,
         launcherScope,
         launcherConfigPath,
-      } = configuration.value;
+      } = effective;
       const launcherPath = launcherConfigPath ?? configPath;
       const launcherRegistrationScope = launcherScope ?? scope;
       selectedConfigPath = configPath;
@@ -364,7 +384,7 @@ export const readClientRegistrationInspections = async (
         record(
           invalidRegistrationStatus(
             client,
-            configuration.value,
+            effective,
             parsedRegistration.error,
             commandIdentity,
           ),
@@ -396,7 +416,7 @@ export const readClientRegistrationInspections = async (
         record(
           invalidRegistrationStatus(
             client,
-            configuration.value,
+            effective,
             nativeApplicability.error.cause,
             commandFacts.identity,
           ),
@@ -461,9 +481,7 @@ export const readClientRegistrationInspections = async (
             commandFacts,
             preferManaged,
           });
-      const observeProbeSetting = hasProjectRegistrationContribution(
-        configuration.value,
-      )
+      const observeProbeSetting = hasProjectRegistrationContribution(effective)
         ? undefined
         : options.observeProbeSetting;
       const status = configuredStatus({
@@ -492,8 +510,10 @@ export const readClientRegistrationInspections = async (
             : undefined) ??
           (parsed.dialect !== "dsh" && commandFacts.identity !== "owned"
             ? clientRegistrationOwnershipRemediation(commandFacts.identity, [
-                launcherPath,
-                ...inlineRegistrationOrigins(client),
+                ...new Set([
+                  launcherPath,
+                  ...inlineRegistrationOrigins(client),
+                ]),
               ])
             : undefined) ??
           (!nativeApplicability.ok
@@ -533,7 +553,7 @@ export const readClientRegistrationInspections = async (
                 registrationEnvironment.value.timeoutInputs,
               )
             : undefined,
-        configuration: configuration.value,
+        configuration: effective,
         alignmentStale: alignment === "stale",
         providerSettings:
           options.providerSettings === undefined
