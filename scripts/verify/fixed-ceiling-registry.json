@@ -59,6 +59,12 @@
       "reason": "Bounds the reply to `apktool --version`, a short fixed-format banner; no analysis input passes through it."
     }
   },
+  "src/application/binaryDiagnostics/StructuredRasterAnalysis.ts": {
+    "limit.name": {
+      "class": "forwarding",
+      "reason": "Relays the FGS parser and raster materializer's named representation limits for the selected byte buffer, dense logical span and retained mapping table; the caller-adjustable hash read budget is independent."
+    }
+  },
   "src/artifacts/AndroidBootImageArtifactReader.ts": {
     "ceiling.name": {
       "class": "forwarding",
