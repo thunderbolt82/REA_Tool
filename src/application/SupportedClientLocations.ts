@@ -128,6 +128,34 @@ export const clientProjectConfigurationPaths = (
   const paths = platform === "win32" ? win32 : posix;
   if (client.format === "pi")
     return [paths.join(projectDirectory, ".pi", "mcp.json")];
+  if (client.format === "copilot_cli") {
+    // Copilot CLI loads `.mcp.json` and `.github/mcp.json` from the working
+    // directory up to the repository root; closer definitions win, and
+    // `.mcp.json` beats `.github/mcp.json` within one directory. Outside a
+    // Git repository only the working directory itself is read.
+    const directories = [projectDirectory];
+    let current = projectDirectory;
+    let rooted = false;
+    for (;;) {
+      try {
+        lstatSync(paths.join(current, ".git"));
+        rooted = true;
+        break;
+      } catch {
+        // No repository marker here; keep walking toward the root.
+      }
+      const parent = paths.dirname(current);
+      if (parent === current) break;
+      current = parent;
+      directories.push(current);
+    }
+    return (rooted ? directories.reverse() : [projectDirectory]).flatMap(
+      (directory) => [
+        paths.join(directory, ".github", "mcp.json"),
+        paths.join(directory, ".mcp.json"),
+      ],
+    );
+  }
   if (client.format !== "opencode") return [];
   const directories: string[] = [];
   let current = projectDirectory;
@@ -149,6 +177,32 @@ export const clientProjectConfigurationPaths = (
     ),
   ];
 };
+
+/**
+ * A project file another client also loads. Its presence alone does not
+ * establish this client's applicability; it is read in native order once
+ * applicability is established by product-specific evidence.
+ */
+export const isSharedClientProjectConfigurationPath = (
+  client: Pick<SetupClient, "format">,
+  path: string,
+  platform: NodeJS.Platform,
+): boolean => {
+  const paths = platform === "win32" ? win32 : posix;
+  return (
+    client.format === "copilot_cli" && paths.basename(path) === ".mcp.json"
+  );
+};
+
+/** Project paths whose presence establishes this client's applicability. */
+export const clientProjectConfigurationEvidencePaths = (
+  client: Pick<SetupClient, "format">,
+  projectDirectory: string,
+  platform: NodeJS.Platform,
+): readonly string[] =>
+  clientProjectConfigurationPaths(client, projectDirectory, platform).filter(
+    (path) => !isSharedClientProjectConfigurationPath(client, path, platform),
+  );
 
 export const copilotDirectory = ({ home, env }: ClientPathContext): string =>
   env.COPILOT_HOME || join(home, ".copilot");
